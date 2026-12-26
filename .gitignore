@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+.DS_Store
+# runtime data: contains victims' names and locations
+messages.json
+queue-*.json
+*.json.tmp
+*.corrupt-*

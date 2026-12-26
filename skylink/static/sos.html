@@ -1,0 +1,167 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SkyLink SOS</title>
+<link rel="icon" href="data:,">
+<style>
+:root{--bg:#f2f4f3;--card:#fff;--ink:#14201d;--mute:#56655f;--line:#c9d2ce;--red:#b3261e;--amber:#8a5300;--blue:#1d5c8f;--green:#1d6b43;color-scheme:light dark}
+@media (prefers-color-scheme:dark){:root{--bg:#0e1513;--card:#172220;--ink:#eef4f1;--mute:#a3b3ad;--line:#33433e;--red:#ff6b5e;--amber:#f0b04a;--blue:#7cc0f5;--green:#62d29a}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.45 system-ui,sans-serif}
+main{max-width:34rem;margin:auto;padding:1.25rem 1rem 3rem}
+h1{font-size:2rem;margin:.2rem 0;letter-spacing:-.02em}
+p{color:var(--mute);margin:.25rem 0 1.25rem}
+label,legend{display:block;font-weight:600;margin:1rem 0 .35rem}
+input[type=text],textarea{width:100%;font:inherit;color:inherit;background:var(--card);border:1px solid var(--line);border-radius:.5rem;padding:.8rem}
+fieldset{border:0;padding:0;margin:0}
+.levels{display:grid;gap:.5rem}
+.levels label{margin:0;display:flex;gap:.7rem;align-items:center;background:var(--card);border:2px solid var(--line);border-radius:.6rem;padding:.75rem}
+.levels small{display:block;font-weight:400;color:var(--mute)}
+.levels label:has(:checked){border-color:var(--c);box-shadow:inset .4rem 0 0 var(--c)}
+button{width:100%;font:700 1.25rem system-ui,sans-serif;color:#fff;background:#b3261e;border:0;border-radius:.6rem;padding:1.1rem;margin-top:1.25rem;cursor:pointer}
+button:disabled{opacity:.6}
+:focus-visible{outline:3px solid var(--blue);outline-offset:2px}
+#error{color:var(--red);font-weight:600}
+.sent{background:var(--card);border:1px solid var(--line);border-radius:.6rem;padding:.9rem;margin-top:.75rem}
+.sent b{display:block;overflow-wrap:anywhere}
+.state{font-weight:700;color:var(--amber)}
+.state.received{color:var(--blue)}
+.state.dispatched,.state.resolved{color:var(--green)}
+</style>
+</head>
+<body>
+<main>
+  <h1>Send SOS</h1>
+  <p>This drone relays your message to the rescue team. No mobile signal needed. Keep this page open to see their response.</p>
+  <form id="form">
+    <label for="name">Your name</label>
+    <input type="text" id="name" maxlength="80" required autocomplete="name">
+    <label for="location">Where are you?</label>
+    <input type="text" id="location" maxlength="200" required placeholder="Building, floor, landmark">
+    <label for="text">What happened?</label>
+    <textarea id="text" rows="4" maxlength="1000" required placeholder="Injuries, people trapped, supplies needed"></textarea>
+    <fieldset>
+      <legend>How urgent?</legend>
+      <div class="levels">
+        <label style="--c:var(--red)"><input type="radio" name="p" value="HIGH" checked><span>High<small>Someone's life is in danger</small></span></label>
+        <label style="--c:var(--amber)"><input type="radio" name="p" value="MEDIUM"><span>Medium<small>Urgent, but stable for now</small></span></label>
+        <label style="--c:var(--blue)"><input type="radio" name="p" value="LOW"><span>Low<small>Information or non-urgent</small></span></label>
+      </div>
+    </fieldset>
+    <button id="send">Send SOS</button>
+    <p id="error" role="alert"></p>
+  </form>
+  <section id="history" aria-live="polite"></section>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const STORE = "skylink-sent";
+const LABELS = {
+  sending: "Not confirmed yet. Retrying; stay on this page.",
+  queued: "Held by the drone, on its way",
+  in_transit: "Held by the drone, on its way",
+  delivered: "Received by the rescue team",
+  received: "Received by the rescue team",
+  dispatched: "Help has been dispatched",
+  resolved: "Marked resolved"
+};
+let sent = [];
+try { sent = JSON.parse(localStorage.getItem(STORE)) || []; } catch {}
+// If the drone holding a message is destroyed, only this phone still has it.
+const RESEND_AFTER = 20000;
+const save = () => { try { localStorage.setItem(STORE, JSON.stringify(sent)); } catch {} };
+
+// crypto.randomUUID needs HTTPS; getRandomValues also works on a plain LAN address.
+function uuid() {
+  const b = crypto.getRandomValues(new Uint8Array(16));
+  b[6] = b[6] & 15 | 64; b[8] = b[8] & 63 | 128;
+  const h = [...b].map(x => x.toString(16).padStart(2, "0")).join("");
+  return `${h.slice(0,8)}-${h.slice(8,12)}-${h.slice(12,16)}-${h.slice(16,20)}-${h.slice(20)}`;
+}
+
+function render() {
+  $("history").replaceChildren(...sent.slice().reverse().map(item => {
+    const box = document.createElement("div");
+    box.className = "sent";
+    const text = document.createElement("b");
+    text.textContent = item.body.message_text;
+    const state = document.createElement("span");
+    state.className = "state " + (item.state === "delivered" ? "received" : item.state);
+    state.textContent = LABELS[item.state] || item.state;
+    box.append(text, state);
+    return box;
+  }));
+}
+
+async function api(path, body) {
+  const response = await fetch(path, {
+    signal: AbortSignal.timeout ? AbortSignal.timeout(8000) : undefined,
+    ...(body && {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)})
+  });
+  const data = await response.json();
+  if (!response.ok) throw Object.assign(new Error(data.error), {status: response.status});
+  return data;
+}
+
+async function deliver(item) {
+  try {
+    item.state = (await api("/api/sos", item.body)).status;
+    item.sentAt = Date.now();
+    $("error").textContent = "";
+  } catch (error) {
+    if (error.status === 400) {           // the drone will never accept this one
+      item.state = "Rejected: " + error.message;
+      $("error").textContent = item.state;
+    }                                     // otherwise stay "sending" and retry
+  }
+  save(); render();
+}
+
+let busy = false;
+async function refresh() {
+  if (busy) return;
+  busy = true;
+  for (const item of sent) {
+    if (item.state === "sending") await deliver(item);
+    else if (item.state in LABELS && item.state !== "resolved") {
+      try {
+        const reply = await api("/api/status?id=" + item.body.message_id);
+        if (reply.ok && reply.status !== "unknown") item.state = reply.status;
+        // The base has not got it and no drone on the route is holding it: send again.
+        // A spare copy is harmless because the base records each ID once.
+        else if (reply.ok && ["queued", "in_transit"].includes(item.state)
+                 && Date.now() - (item.sentAt || 0) > RESEND_AFTER) item.state = "sending";
+      } catch {}
+    }
+  }
+  busy = false;
+  save(); render();
+}
+
+$("form").addEventListener("submit", async event => {
+  event.preventDefault();
+  const item = {state: "sending", body: {
+    message_id: uuid(),
+    sender_name: $("name").value.trim(),
+    location: $("location").value.trim(),
+    message_text: $("text").value.trim(),
+    priority: document.querySelector("input[name=p]:checked").value
+  }};
+  if (!item.body.sender_name || !item.body.location || !item.body.message_text) {
+    $("error").textContent = "Fill in your name, location and what happened.";
+    return;
+  }
+  sent.push(item); save(); render();
+  $("send").disabled = true;
+  await deliver(item);
+  $("send").disabled = false;
+  if (item.state !== "sending") $("text").value = "";
+});
+
+render();
+setInterval(refresh, 3000);
+</script>
+</body>
+</html>
