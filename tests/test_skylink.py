@@ -262,8 +262,8 @@ class StorageTests(Case):
         self.assertTrue(any("corrupt" in name for name in os.listdir(self.folder)))
 
     def test_message_is_not_confirmed_if_it_cannot_be_saved(self):
-        os.mkdir(self.path("blocker"))
-        base = self.base(messages_file=self.path("blocker"))
+        base = self.base()
+        os.mkdir(self.path("blocker"))  # saving over a folder fails on every system
         base.messages_file = self.path("blocker")
         self.assertFalse(base.submit(message())["ok"])
         self.assertEqual(base.inbox(), [])
