@@ -96,8 +96,8 @@ const svg = (tag, attrs, text) => {
   return node;
 };
 const post = (path, body) => fetch(path, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)})
-  .then(r => { if (!r.ok) throw new Error(); return refresh(); })
-  .catch(() => alert("That action failed. Check that the base station is still running."));
+  .then(async r => { if (!r.ok) throw new Error((await r.json()).error); return refresh(); })
+  .catch(e => alert(e instanceof TypeError ? "Cannot reach the base station. Check that it is still running." : e.message));
 
 function beep() {
   if (!audio) return;

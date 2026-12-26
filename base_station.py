@@ -8,7 +8,7 @@ http://127.0.0.1:8000. They are saved to messages.json.
 
 import argparse
 import os
-import threading
+import time
 
 from skylink import protocol, web
 from skylink.base import BaseStation
@@ -41,7 +41,8 @@ def main():
     print(f"  Signed frames                     : {'on' if args.key else 'off (use --key)'}")
     print("\nWaiting for emergency messages. Press Ctrl+C to stop.\n", flush=True)
     try:
-        threading.Event().wait()
+        while True:  # an untimed wait ignores Ctrl+C on older Windows
+            time.sleep(1)
     except KeyboardInterrupt:
         print(f"\nShutting down. {len(base.inbox())} messages on file.")
     finally:

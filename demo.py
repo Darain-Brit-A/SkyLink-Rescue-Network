@@ -11,6 +11,7 @@ import itertools
 import os
 import tempfile
 import threading
+import time
 
 from skylink import protocol, web
 from skylink.base import BaseStation
@@ -132,7 +133,8 @@ def main():
               f"\n  Victim SOS page  : http://127.0.0.1:{mesh.portal.port}"
               "\n  Press Ctrl+C to stop.\n", flush=True)
         try:
-            threading.Event().wait()
+            while True:  # an untimed wait ignores Ctrl+C on older Windows
+                time.sleep(1)
         except KeyboardInterrupt:
             pass
         finally:

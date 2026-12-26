@@ -158,7 +158,8 @@ class Node:
                 if path and path[-1] == self.route()[2]:
                     return {"ok": False, "error": "already holding it, routing via you"}
                 return {"ok": True, "status": "queued"}
-            if len(self.queue) >= MAX_QUEUE and message["priority"] != "HIGH":
+            # HIGH gets twice the room. A refused sender keeps its copy and retries.
+            if len(self.queue) >= MAX_QUEUE * (2 if message["priority"] == "HIGH" else 1):
                 return {"ok": False, "error": "node queue is full"}
             self.queue[message_id] = {
                 "msg": message,
@@ -237,6 +238,8 @@ class Node:
             return True
         if not reply.get("ok"):
             self.log(f"{name} refused: {reply.get('error')}; will retry")
+            return False
+        if self.stopped.is_set():  # a restarted drone may own the queue file now
             return False
         message_id = item["msg"]["message_id"]
         with self.lock:

@@ -23,7 +23,7 @@ fieldset{border:0;padding:0;margin:0}
 button{width:100%;font:700 1.25rem system-ui,sans-serif;color:#fff;background:#b3261e;border:0;border-radius:.6rem;padding:1.1rem;margin-top:1.25rem;cursor:pointer}
 button:disabled{opacity:.6}
 :focus-visible{outline:3px solid var(--blue);outline-offset:2px}
-#error{color:var(--red);font-weight:600}
+#error,#lost{color:var(--red);font-weight:600}
 .sent{background:var(--card);border:1px solid var(--line);border-radius:.6rem;padding:.9rem;margin-top:.75rem}
 .sent b{display:block;overflow-wrap:anywhere}
 .state{font-weight:700;color:var(--amber)}
@@ -35,6 +35,7 @@ button:disabled{opacity:.6}
 <main>
   <h1>Send SOS</h1>
   <p>This drone relays your message to the rescue team. No mobile signal needed. Keep this page open to see their response.</p>
+  <p id="lost" role="alert" hidden>Lost contact with this drone. If it does not come back, connect to another drone and send your SOS again.</p>
   <form id="form">
     <label for="name">Your name</label>
     <input type="text" id="name" maxlength="80" required autocomplete="name">
@@ -123,6 +124,12 @@ let busy = false;
 async function refresh() {
   if (busy) return;
   busy = true;
+  try {
+    await fetch("/", {cache: "no-store", signal: AbortSignal.timeout ? AbortSignal.timeout(8000) : undefined});
+    $("lost").hidden = true;
+  } catch {
+    $("lost").hidden = false;
+  }
   for (const item of sent) {
     if (item.state === "sending") await deliver(item);
     else if (item.state in LABELS && item.state !== "resolved") {

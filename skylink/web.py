@@ -4,7 +4,7 @@ import ipaddress
 import json
 import threading
 import time
-from collections import defaultdict, deque
+from collections import defaultdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -125,28 +125,31 @@ def dashboard(base, host="127.0.0.1", port=8000, mesh=None):
 
 def portal(node, host="0.0.0.0", port=8080, limit=10, window=60):
     """SOS page served by a drone, so a victim only needs a phone browser."""
-    recent = defaultdict(deque)
+    recent = defaultdict(dict)  # device -> {message_id: when it was accepted}
     lock = threading.Lock()
 
-    def allowed(peer):
+    def submit_limited(peer, message):
+        """Count only new messages the drone accepted, never retries or refusals."""
         now = time.monotonic()
-        with lock:
-            times = recent[peer]
-            while times and now - times[0] > window:
-                times.popleft()
-            if len(times) >= limit:
-                return False
-            times.append(now)
-            return True
+        with lock:  # held across submit so parallel requests cannot slip past
+            accepted = recent[peer]
+            for old in [i for i, when in accepted.items() if now - when > window]:
+                del accepted[old]
+            if message["message_id"] not in accepted and len(accepted) >= limit:
+                return None
+            reply = node.submit(message)
+            if reply["ok"]:
+                accepted.setdefault(message["message_id"], now)
+            return reply
 
     def send_sos(data, peer):
         message = protocol.make_message(
             data.get("sender_name", ""), data.get("location", ""),
             data.get("message_text", ""), data.get("priority", "HIGH"),
             data.get("message_id"))
-        if not allowed(peer):
+        reply = submit_limited(peer, message)
+        if reply is None:
             return 429, {"error": "too many messages; wait a minute"}
-        reply = node.submit(message)
         return (200 if reply["ok"] else 503), dict(reply, message_id=message["message_id"])
 
     def status(data, peer):

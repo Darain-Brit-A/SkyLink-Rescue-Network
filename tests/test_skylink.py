@@ -5,10 +5,12 @@ import os
 import socket
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import urllib.error
 import urllib.request
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -267,6 +269,76 @@ class StorageTests(Case):
         self.assertEqual(base.inbox(), [])
 
 
+class RegressionTests(Case):
+    def test_a_replayed_reply_cannot_make_a_drone_drop_a_message(self):
+        stale = protocol.encode({"ok": True, "status": "delivered"}, "k")
+        fake = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(fake.close)
+
+        def replay():
+            connection, _ = fake.accept()
+            with connection:
+                protocol.read_line(connection, 3)
+                connection.sendall(stale)
+
+        threading.Thread(target=replay, daemon=True).start()
+        with self.assertRaises(ProtocolError):
+            protocol.request(fake.getsockname(), {"type": "msg", "msg": message()}, "k")
+
+    def test_invisible_joiners_survive_cleaning(self):
+        text = "\u0d05\u0d35\u0d28\u0d4d\u200d \U0001F468\u200d\U0001F469"
+        self.assertEqual(message(text)["message_text"], text)
+
+    def test_address_without_an_internet_route(self):
+        offline = mock.patch("socket.socket.connect", side_effect=OSError)
+        names = mock.patch("socket.gethostbyname_ex",
+                           return_value=("pc", [], ["127.0.0.1", "192.168.4.2"]))
+        with offline, names:
+            self.assertEqual(protocol.lan_ip(), "192.168.4.2")
+
+    def test_refused_message_is_kept(self):
+        full = protocol.Server(("127.0.0.1", 0), lambda frame, peer:
+                               {"ok": True, "name": "X", "cost": 1} if frame["type"] == "hello"
+                               else {"ok": False, "error": "node queue is full"},
+                               log=lambda text: None).start()
+        self.addCleanup(full.stop)
+        drone = self.node("D1", [full.server_address[1]])
+        self.routed(drone)
+        drone.submit(message())
+        time.sleep(0.3)
+        self.assertEqual(len(drone.queue), 1)
+
+    def test_resending_does_not_undo_a_dispatch(self):
+        base = self.base()
+        sos = message()
+        base.submit(sos)
+        base.set_status(sos["message_id"], "dispatched")
+        base.submit(sos)
+        self.assertEqual(base.status(sos["message_id"])["status"], "dispatched")
+
+    def test_oversized_frame_is_refused(self):
+        left, right = socket.socketpair()
+        with left, right:
+            threading.Thread(target=left.sendall, args=(b"x" * 40000,), daemon=True).start()
+            with self.assertRaisesRegex(ProtocolError, "too large"):
+                protocol.read_line(right, 3)
+
+    def test_full_queue_still_takes_high_but_not_without_limit(self):
+        drone = self.node("D1", [self.free_port()])
+        with mock.patch("skylink.node.MAX_QUEUE", 2):
+            results = [drone.submit(message(priority=p))["ok"]
+                       for p in ("LOW", "LOW", "LOW", "HIGH", "HIGH", "HIGH")]
+        self.assertEqual(results, [True, True, False, True, True, False])
+
+    def test_status_query_stops_after_too_many_hops(self):
+        base = self.base()
+        drone = self.node("D1", [base.port])
+        self.routed(drone)
+        sos = message()
+        self.assertTrue(drone.status(sos["message_id"])["ok"])
+        self.assertFalse(drone.status(sos["message_id"], protocol.UNREACHABLE)["ok"])
+
+
 class SenderTests(Case):
     def test_falls_back_to_the_next_drone(self):
         base = self.base()
@@ -346,6 +418,18 @@ class WebTests(Case):
         self.assertEqual(self.call(portal + "/api/sos", {"sender_name": "A"})[0], 400)
         codes = [self.call(portal + "/api/sos", good)[0] for _ in range(3)]
         self.assertEqual(codes, [200, 200, 429])
+
+    def test_retries_do_not_use_up_the_limit(self):
+        drone = self.node("D1", [self.free_port()])
+        portal = self.serve(web.portal(drone, "127.0.0.1", 0, limit=2))
+        sos = {"sender_name": "A", "location": "B", "message_text": "C",
+               "priority": "LOW", "message_id": message()["message_id"]}
+        codes = [self.call(portal + "/api/sos", sos)[0] for _ in range(5)]
+        with mock.patch("skylink.node.MAX_QUEUE", 1):
+            refused = dict(sos, message_id=message()["message_id"])
+            codes += [self.call(portal + "/api/sos", refused)[0] for _ in range(5)]
+        codes.append(self.call(portal + "/api/sos", dict(refused, priority="HIGH"))[0])
+        self.assertEqual(codes, [200] * 5 + [503] * 5 + [200])
 
 
 if __name__ == "__main__":

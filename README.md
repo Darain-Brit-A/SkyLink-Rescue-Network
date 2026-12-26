@@ -71,7 +71,8 @@ python node.py --name D2 --neighbor 192.168.1.10 --neighbor 192.168.1.20:5001
 python node.py --name D3 --neighbor 192.168.1.10 --neighbor 192.168.1.20:5001
 ```
 
-Stop D2 and D1 switches to D3 within a few seconds. Each drone prints which neighbours are up,
+Each drone waits 1 second before forwarding, to simulate transmission time; change it with
+`--delay`. Stop D2 and D1 switches to D3 within a few seconds. Each drone prints which neighbours are up,
 and why one is not.
 
 To run several drones on **one** computer, also give each its own `--port`, and
@@ -83,7 +84,7 @@ To run several drones on **one** computer, also give each its own `--port`, and
 |---|---|
 | Routing | Path vector (distance vector that also carries the path, as BGP does). Each drone asks its neighbours every second for their route to base, listed drone by drone, and uses the shortest. A route that already passes through the asker is ignored, so loops of any size are rejected and losing the base does not count to infinity. 16 hops means unreachable. |
 | Reliability | Store and forward. A drone deletes a message only after the next hop confirms it. Undelivered messages are saved to disk and survive a restart. |
-| Lost drones | If the drone holding a message is destroyed, the SOS page sends it again once the base can be reached and reports it unknown (after about 20 seconds). `sender_client.py` does the same when you check status. |
+| Lost drones | If the drone holding a message is destroyed, the SOS page sends it again once the base can be reached and reports it unknown (after about 20 seconds). `sender_client.py` does the same when you check status. If the destroyed drone is the one the phone is connected to, the page warns that contact is lost and the SOS must be sent again from another drone. |
 | Priority | Each drone always sends the most urgent message next: HIGH, then MEDIUM, then LOW; oldest first within a level. |
 | Duplicates | A lost confirmation can cause a resend. The base station records each message ID once. |
 | Framing | One JSON object per line over TCP, up to 32 KB. |
@@ -115,10 +116,10 @@ Limits, which matter before using this for anything real:
 
 - Signing is **not encryption**. Names, locations and messages can be read on the network.
 - The SOS page is open to anyone on the Wi-Fi, by design. It limits each device to
-  10 messages a minute and does not verify who people are. `--key` does not cover it.
+  10 new messages a minute (retries are free) and does not verify who people are. `--key` does not cover it.
 - The dashboard has no login, so it listens only on the base station itself unless you
   pass `--web-host`.
-- Captured signed frames can be replayed. The base ignores repeated message IDs.
+- Captured signed requests can be replayed; the base ignores repeated message IDs. Replies cannot, because each must repeat its request's random nonce.
 - The "drones" are laptops on shared Wi-Fi. Radio range is simulated by the neighbour list.
 - Neighbours are configured by hand; there is no automatic discovery.
 - Browser location (GPS) is not used because it requires HTTPS, so people type where they are.

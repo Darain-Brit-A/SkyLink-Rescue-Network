@@ -12,7 +12,7 @@ Victims can open http://<this machine>:8080 on a phone.
 
 import argparse
 import os
-import threading
+import time
 
 from skylink import protocol, web
 from skylink.node import Node
@@ -59,7 +59,8 @@ def main():
         print(f"  Restored        : {len(node.queue)} undelivered messages")
     print("\nPress Ctrl+C to stop.\n", flush=True)
     try:
-        threading.Event().wait()
+        while True:  # an untimed wait ignores Ctrl+C on older Windows
+            time.sleep(1)
     except KeyboardInterrupt:
         print(f"\nShutting down. {len(node.queue)} undelivered messages kept on disk.")
     finally:

@@ -6,7 +6,8 @@ newline (not the size of a recv() call) marks the end of a frame.
 
 With a shared key, each line is wrapped as {"body": "<json>", "mac": "<hex>"}
 and signed with HMAC-SHA256. This proves who sent a frame and that it was not
-altered. It does not hide the contents.
+altered. It does not hide the contents. Each signed request also carries a
+random nonce that the reply must repeat, so an old "got it" cannot be replayed.
 """
 
 import hashlib
@@ -32,7 +33,8 @@ class ProtocolError(Exception):
 
 def clean(value, limit):
     """Strip control characters (stops terminal escape injection) and truncate."""
-    text = "".join(c if c.isprintable() else " " for c in str(value))
+    # The zero-width joiners are invisible but needed by Indic scripts and emoji.
+    text = "".join(c if c.isprintable() or c in "\u200c\u200d" else " " for c in str(value))
     return " ".join(text.split())[:limit]
 
 
@@ -118,14 +120,20 @@ def read_line(sock, timeout):
 
 def request(address, obj, key=None, timeout=3.0):
     """Send one request and return the reply. Raises OSError or ProtocolError."""
+    if key:
+        obj = dict(obj, nonce=uuid.uuid4().hex)
     with socket.create_connection(address, timeout=timeout) as sock:
         sock.sendall(encode(obj, key))
-        return decode(read_line(sock, timeout), key)
+        reply = decode(read_line(sock, timeout), key)
+    if key and reply.get("nonce") != obj["nonce"]:
+        raise ProtocolError("reply does not belong to this request")
+    return reply
 
 
 class _Handler(socketserver.BaseRequestHandler):
     def handle(self):
         server = self.server
+        frame = {}
         try:
             frame = decode(read_line(self.request, 5.0), server.key)
             reply = server.dispatch(frame, self.client_address[0])
@@ -134,6 +142,8 @@ class _Handler(socketserver.BaseRequestHandler):
             reply = {"ok": False, "error": str(error)}
         except OSError:
             return
+        if "nonce" in frame:
+            reply = dict(reply, nonce=frame["nonce"])
         try:
             self.request.sendall(encode(reply, server.key))
         except OSError:
@@ -212,8 +222,12 @@ def lan_ip():
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
             s.connect(("10.255.255.255", 1))
             return s.getsockname()[0]
-    except OSError:
-        return "127.0.0.1"
+    except OSError:  # a network with no gateway, likely in a disaster
+        try:
+            addresses = socket.gethostbyname_ex(socket.gethostname())[2]
+        except OSError:
+            addresses = []
+        return next((a for a in addresses if not a.startswith("127.")), "127.0.0.1")
 
 
 def parse_address(text, default_port):
