@@ -65,17 +65,17 @@ class Mesh:
         this = self
 
         class Gateway:  # follows D1 across knock-outs and restarts
-            def submit(self, message):
+            def submit(self, message, path=(), source=None):
                 node = this.nodes["D1"]
                 if node.stopped.is_set():
                     return {"ok": False, "error": "drone D1 is offline"}
-                return node.submit(message)
+                return node.submit(message, path, source)
 
-            def status(self, message_id):
+            def status(self, key):
                 node = this.nodes["D1"]
                 if node.stopped.is_set():
                     return {"ok": False, "error": "drone D1 is offline"}
-                return node.status(message_id)
+                return node.status(key)
 
         self.portal = web.portal(Gateway(), "127.0.0.1", self.portal_port).start()
 

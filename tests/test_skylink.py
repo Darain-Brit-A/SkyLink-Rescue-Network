@@ -124,9 +124,9 @@ class MeshTests(Case):
         d1.submit(sos)
         self.wait(lambda: base.inbox(), "delivery")
         self.assertEqual(base.inbox()[0]["path"], ["D1", "D2"])
-        self.assertEqual(d1.status(sos["message_id"])["status"], "received")
-        base.set_status(sos["message_id"], "dispatched")
-        self.assertEqual(d1.status(sos["message_id"])["status"], "dispatched")
+        self.assertEqual(d1.status(protocol.fingerprint(sos))["status"], "received")
+        base.set_status(protocol.fingerprint(sos), "dispatched")
+        self.assertEqual(d1.status(protocol.fingerprint(sos))["status"], "dispatched")
 
     def test_reroutes_when_a_drone_dies(self):
         base = self.base()
@@ -251,7 +251,7 @@ class StorageTests(Case):
         base = self.base()
         sos = message()
         base.submit(sos)
-        base.set_status(sos["message_id"], "dispatched")
+        base.set_status(protocol.fingerprint(sos), "dispatched")
         base.stop()
         self.assertEqual(self.base().inbox()[0]["status"], "dispatched")
 
@@ -312,9 +312,9 @@ class RegressionTests(Case):
         base = self.base()
         sos = message()
         base.submit(sos)
-        base.set_status(sos["message_id"], "dispatched")
+        base.set_status(protocol.fingerprint(sos), "dispatched")
         base.submit(sos)
-        self.assertEqual(base.status(sos["message_id"])["status"], "dispatched")
+        self.assertEqual(base.status(protocol.fingerprint(sos))["status"], "dispatched")
 
     def test_oversized_frame_is_refused(self):
         left, right = socket.socketpair()
@@ -335,8 +335,8 @@ class RegressionTests(Case):
         drone = self.node("D1", [base.port])
         self.routed(drone)
         sos = message()
-        self.assertTrue(drone.status(sos["message_id"])["ok"])
-        self.assertFalse(drone.status(sos["message_id"], protocol.UNREACHABLE)["ok"])
+        self.assertTrue(drone.status(protocol.fingerprint(sos))["ok"])
+        self.assertFalse(drone.status(protocol.fingerprint(sos), protocol.UNREACHABLE)["ok"])
 
 
 class SenderTests(Case):
@@ -397,8 +397,8 @@ class WebTests(Case):
             "sender_name": "Ravi", "location": "Gym", "message_text": "water", "priority": "LOW"})
         self.assertEqual(code, 200)
         self.wait(lambda: self.call(board + "/api/state")[1]["messages"], "message on dashboard")
-        self.call(board + "/api/status", {"id": sent["message_id"], "status": "dispatched"})
-        reply = self.call(f"{portal}/api/status?id={sent['message_id']}")[1]
+        self.call(board + "/api/status", {"key": sent["key"], "status": "dispatched"})
+        reply = self.call(f"{portal}/api/status?key={sent['key']}")[1]
         self.assertEqual(reply["status"], "dispatched")
 
     def test_rejects_hostile_requests(self):

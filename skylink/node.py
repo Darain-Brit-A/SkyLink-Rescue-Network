@@ -20,10 +20,11 @@ import time
 import uuid
 
 from . import protocol
-from .protocol import PRIORITIES, UNREACHABLE, ProtocolError
+from .protocol import MAX_PATH, PRIORITIES, UNREACHABLE, ProtocolError
 
 MAX_QUEUE = 500
-MAX_PATH = 32
+MAX_PER_SOURCE = 20     # waiting messages from one phone on this drone's SOS page
+MAX_DELIVERED = 10_000
 
 
 def _unknown(name=None, error=None):
@@ -42,10 +43,10 @@ class Node:
         self.stopped = threading.Event()
         self.set_neighbors(neighbors)
         self.warned = set()
-        self.queue = {}        # message_id -> {"msg", "path", "since"}
-        self.delivered = set()  # ids the base station has confirmed
+        self.queue = {}      # fingerprint -> {"msg", "path", "since", "source"}
+        self.delivered = {}  # fingerprints the base station has confirmed, oldest first
         for item in protocol.load_json(queue_file, []):
-            self.queue[item["msg"]["message_id"]] = item
+            self.queue[protocol.fingerprint(item["msg"])] = item
         self.server = protocol.Server((host, port), self.dispatch, key, self.log)
         self.port = self.server.server_address[1]
 
@@ -117,7 +118,8 @@ class Node:
             reply = protocol.request(address, {"type": "hello"}, self.key, self.timeout)
             if not reply.get("ok"):
                 raise ProtocolError(reply.get("error", "refused"))
-            name, cost = str(reply["name"])[:40], int(reply["cost"])
+            name = protocol.clean(reply["name"], 40)
+            cost = max(0, min(int(reply["cost"]), UNREACHABLE))
             ids = [str(i) for i in reply.get("ids", [])][:UNREACHABLE]
             if reply.get("id") == self.id:
                 self._set_neighbor(address, name, error="that address is this drone itself")
@@ -135,7 +137,7 @@ class Node:
                                               "Wi-Fi and firewall)")
         except (OSError, ProtocolError) as error:
             self._set_neighbor(address, error=str(error))
-        except (KeyError, ValueError, TypeError):
+        except (KeyError, ValueError, TypeError, OverflowError):
             self._set_neighbor(address, error="it sent a reply that makes no sense")
 
     def _heartbeat_loop(self, address):
@@ -145,14 +147,15 @@ class Node:
 
     # -- receiving ---------------------------------------------------------
 
-    def submit(self, message, path=()):
+    def submit(self, message, path=(), source=None):
         """Take custody of a message. Returns the reply to give the sender."""
         message = protocol.validate(message)
-        message_id = message["message_id"]
+        message_id, key = message["message_id"], protocol.fingerprint(message)
+        path = protocol.clean_path(path)
         with self.lock:
-            if message_id in self.delivered:
+            if key in self.delivered:
                 return {"ok": True, "status": "delivered"}
-            if message_id in self.queue:
+            if key in self.queue:
                 # If we both hold it and route through each other, saying "got it"
                 # both ways would make both of us delete it. Refuse instead.
                 if path and path[-1] == self.route()[2]:
@@ -161,31 +164,33 @@ class Node:
             # HIGH gets twice the room. A refused sender keeps its copy and retries.
             if len(self.queue) >= MAX_QUEUE * (2 if message["priority"] == "HIGH" else 1):
                 return {"ok": False, "error": "node queue is full"}
-            self.queue[message_id] = {
-                "msg": message,
-                "path": [str(p)[:40] for p in path][-MAX_PATH:],
-                "since": time.time(),
-            }
+            if source and self._waiting(source) >= MAX_PER_SOURCE:
+                return {"ok": False, "error": "too many of your messages are still waiting"}
+            self.queue[key] = {"msg": message, "path": path, "since": time.time(),
+                               "source": source}
             try:
                 self._save()
             except OSError as error:
-                del self.queue[message_id]
+                del self.queue[key]
                 return {"ok": False, "error": f"cannot store message: {error}"}
         self.log(f"queued {message['priority']} {message_id[:8]} from {message['sender_name']}")
         self.wake.set()
         return {"ok": True, "status": "queued"}
 
-    def status(self, message_id, hops=0):
+    def _waiting(self, source):
+        return sum(item.get("source") == source for item in self.queue.values())
+
+    def status(self, key, hops=0):
         """Ask toward the base station what happened to a message."""
         with self.lock:
-            if message_id in self.queue:
+            if key in self.queue:
                 return {"ok": True, "status": "in_transit", "held_by": self.name}
         _, address, _ = self.route()
         # The hop limit stops a query circling while routes are settling.
         if address is None or hops >= UNREACHABLE:
             return {"ok": False, "error": "no route to base station"}
         try:
-            return protocol.request(address, {"type": "status", "id": message_id, "hops": hops + 1},
+            return protocol.request(address, {"type": "status", "key": key, "hops": hops + 1},
                                     self.key, self.timeout)
         except (OSError, ProtocolError):
             return {"ok": False, "error": "base station not reachable right now"}
@@ -198,12 +203,11 @@ class Node:
                 return {"ok": True, "name": self.name, "id": self.id, "cost": cost,
                         "ids": self._route_ids()}
         if kind == "msg":
-            path = frame.get("path")
-            return self.submit(frame.get("msg"), path if isinstance(path, list) else [])
+            return self.submit(frame.get("msg"), frame.get("path"))
         if kind == "status":
             hops = frame.get("hops", 0)
-            return self.status(str(frame.get("id"))[:40],
-                               hops if isinstance(hops, int) else UNREACHABLE)
+            valid = isinstance(hops, int) and 0 <= hops < UNREACHABLE
+            return self.status(str(frame.get("key"))[:64], hops if valid else UNREACHABLE)
         raise ProtocolError("unknown request type")
 
     # -- forwarding --------------------------------------------------------
@@ -211,10 +215,19 @@ class Node:
     def _save(self):
         protocol.save_json(self.queue_file, list(self.queue.values()))
 
-    def _next_item(self):
+    def ordered(self):
+        """Queue in sending order: urgency, then sources take turns, then age."""
         with self.lock:
-            return min(self.queue.values(), default=None,
-                       key=lambda i: (PRIORITIES[i["msg"]["priority"]], i["since"]))
+            turns, ranked = {}, []
+            for item in sorted(self.queue.values(), key=lambda i: i["since"]):
+                priority = PRIORITIES[item["msg"]["priority"]]
+                source = item.get("source")
+                turn = turns[priority, source] = turns.get((priority, source), -1) + 1
+                ranked.append(((priority, turn if source else 0, item["since"]), item))
+            return [item for _, item in sorted(ranked, key=lambda pair: pair[0])]
+
+    def _next_item(self):
+        return next(iter(self.ordered()), None)
 
     def _forward_one(self):
         """Try to hand the most urgent message to the next hop."""
@@ -241,11 +254,13 @@ class Node:
             return False
         if self.stopped.is_set():  # a restarted drone may own the queue file now
             return False
-        message_id = item["msg"]["message_id"]
+        message_id, key = item["msg"]["message_id"], protocol.fingerprint(item["msg"])
         with self.lock:
-            self.queue.pop(message_id, None)
+            self.queue.pop(key, None)
             if reply.get("status") == "delivered":
-                self.delivered.add(message_id)
+                self.delivered[key] = True
+                while len(self.delivered) > MAX_DELIVERED:
+                    del self.delivered[next(iter(self.delivered))]
             try:
                 self._save()
             except OSError as error:

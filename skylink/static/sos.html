@@ -22,6 +22,7 @@ fieldset{border:0;padding:0;margin:0}
 .levels label:has(:checked){border-color:var(--c);box-shadow:inset .4rem 0 0 var(--c)}
 button{width:100%;font:700 1.25rem system-ui,sans-serif;color:#fff;background:#b3261e;border:0;border-radius:.6rem;padding:1.1rem;margin-top:1.25rem;cursor:pointer}
 button:disabled{opacity:.6}
+button.quiet{font-size:1rem;font-weight:400;color:var(--mute);background:none;border:1px solid var(--line);padding:.7rem}
 :focus-visible{outline:3px solid var(--blue);outline-offset:2px}
 #error,#lost{color:var(--red);font-weight:600}
 .sent{background:var(--card);border:1px solid var(--line);border-radius:.6rem;padding:.9rem;margin-top:.75rem}
@@ -55,6 +56,7 @@ button:disabled{opacity:.6}
     <p id="error" role="alert"></p>
   </form>
   <section id="history" aria-live="polite"></section>
+  <button type="button" id="clear" class="quiet" hidden>Clear my messages from this phone</button>
 </main>
 <script>
 const $ = id => document.getElementById(id);
@@ -72,6 +74,10 @@ let sent = [];
 try { sent = JSON.parse(localStorage.getItem(STORE)) || []; } catch {}
 // If the drone holding a message is destroyed, only this phone still has it.
 const RESEND_AFTER = 20000;
+// Names and injuries should not sit on a phone for ever.
+const KEEP = 24 * 60 * 60 * 1000;
+for (const item of sent) item.createdAt ??= Date.now();
+sent = sent.filter(item => Date.now() - item.createdAt < KEEP);
 const save = () => { try { localStorage.setItem(STORE, JSON.stringify(sent)); } catch {} };
 
 // crypto.randomUUID needs HTTPS; getRandomValues also works on a plain LAN address.
@@ -83,6 +89,7 @@ function uuid() {
 }
 
 function render() {
+  $("clear").hidden = !sent.length;
   $("history").replaceChildren(...sent.slice().reverse().map(item => {
     const box = document.createElement("div");
     box.className = "sent";
@@ -108,7 +115,9 @@ async function api(path, body) {
 
 async function deliver(item) {
   try {
-    item.state = (await api("/api/sos", item.body)).status;
+    const reply = await api("/api/sos", item.body);
+    item.state = reply.status;
+    item.key = reply.key;
     item.sentAt = Date.now();
     $("error").textContent = "";
   } catch (error) {
@@ -134,7 +143,7 @@ async function refresh() {
     if (item.state === "sending") await deliver(item);
     else if (item.state in LABELS && item.state !== "resolved") {
       try {
-        const reply = await api("/api/status?id=" + item.body.message_id);
+        const reply = await api("/api/status?key=" + item.key);
         if (reply.ok && reply.status !== "unknown") item.state = reply.status;
         // The base has not got it and no drone on the route is holding it: send again.
         // A spare copy is harmless because the base records each ID once.
@@ -149,7 +158,7 @@ async function refresh() {
 
 $("form").addEventListener("submit", async event => {
   event.preventDefault();
-  const item = {state: "sending", body: {
+  const item = {state: "sending", createdAt: Date.now(), body: {
     message_id: uuid(),
     sender_name: $("name").value.trim(),
     location: $("location").value.trim(),
@@ -167,7 +176,12 @@ $("form").addEventListener("submit", async event => {
   if (item.state !== "sending") $("text").value = "";
 });
 
-render();
+$("clear").addEventListener("click", () => {
+  if (!confirm("Remove your messages from this phone? Any not yet received will not be sent again.")) return;
+  sent = []; save(); render();
+});
+
+save(); render();
 setInterval(refresh, 3000);
 </script>
 </body>

@@ -86,9 +86,9 @@ To run several drones on **one** computer, also give each its own `--port`, and
 | Reliability | Store and forward. A drone deletes a message only after the next hop confirms it. Undelivered messages are saved to disk and survive a restart. |
 | Lost drones | If the drone holding a message is destroyed, the SOS page sends it again once the base can be reached and reports it unknown (after about 20 seconds). `sender_client.py` does the same when you check status. If the destroyed drone is the one the phone is connected to, the page warns that contact is lost and the SOS must be sent again from another drone. |
 | Priority | Each drone always sends the most urgent message next: HIGH, then MEDIUM, then LOW; oldest first within a level. |
-| Duplicates | A lost confirmation can cause a resend. The base station records each message ID once. |
+| Duplicates | A lost confirmation can cause a resend. A repeat is the same ID **and** the same name, place, text and priority; it is recorded once. Reusing someone's ID with other text cannot hide their message. |
 | Framing | One JSON object per line over TCP, up to 32 KB. |
-| Integrity | Optional HMAC-SHA256 signing with a shared key. |
+| Integrity | Optional HMAC-SHA256 signing with a shared key. Each signed request names the address it was sent to, so it cannot be relayed or bounced back. |
 | Receipts | A status query travels toward the base: received, dispatched, resolved. |
 
 ```
@@ -115,11 +115,20 @@ On macOS or Linux use `export SKYLINK_KEY=...`. Each program also accepts `--key
 Limits, which matter before using this for anything real:
 
 - Signing is **not encryption**. Names, locations and messages can be read on the network.
+- **Without a key (the default), anyone on the Wi-Fi can send fake messages, and can fake
+  "received" and "dispatched" replies** if they can intercept traffic. The programs warn you.
+  A key on a victim's `sender_client.py` means handing them the network's secret.
+- Signed mode compares IP addresses, so it does not work across NAT or port forwarding.
 - The SOS page is open to anyone on the Wi-Fi, by design. It limits each device to
   10 new messages a minute (retries are free) and does not verify who people are. `--key` does not cover it.
 - The dashboard has no login, so it listens only on the base station itself unless you
   pass `--web-host`.
-- Captured signed requests can be replayed; the base ignores repeated message IDs. Replies cannot, because each must repeat its request's random nonce.
+- Captured signed requests can be replayed to the same machine; repeats are ignored.
+- Flood protection: each phone has a limit, waiting messages from different phones take turns,
+  and web connections are capped and timed out. Someone using many addresses can still slow
+  things, and the base station's message file has no size limit (refusing there would delay
+  real victims).
+- The SOS page keeps your messages in the phone's browser for 24 hours, with a button to clear them.
 - The "drones" are laptops on shared Wi-Fi. Radio range is simulated by the neighbour list.
 - Neighbours are configured by hand; there is no automatic discovery.
 - Browser location (GPS) is not used because it requires HTTPS, so people type where they are.

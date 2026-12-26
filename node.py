@@ -54,6 +54,8 @@ def main():
     print(f"  Mesh address    : {ip}:{node.port}")
     if portal:
         print(f"  Victim SOS page : http://{ip}:{portal.port}")
+    if not args.key:
+        print(f"  {protocol.UNSIGNED_WARNING}")
     print(f"  Neighbours      : {', '.join(f'{h}:{p}' for h, p in neighbors)}")
     if node.queue:
         print(f"  Restored        : {len(node.queue)} undelivered messages")

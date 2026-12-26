@@ -82,7 +82,7 @@ svg{width:100%;height:auto;display:block}
 <script>
 const $ = id => document.getElementById(id);
 const NEXT = {received: ["dispatched", "Dispatch help"], dispatched: ["resolved", "Mark resolved"]};
-let known = null, audio = null, lastList = "", lastMesh = "";
+let known = null, audio = null, lastList = "", lastMesh = "", version = "";
 
 const el = (tag, props = {}, ...children) => {
   const node = Object.assign(document.createElement(tag), props);
@@ -119,8 +119,8 @@ function renderList(messages) {
   const open = messages.filter(m => m.status !== "resolved");
   for (const level of ["HIGH", "MEDIUM", "LOW"]) $("c" + level).textContent = open.filter(m => m.priority === level).length;
   $("cOpen").textContent = open.length;
-  if (known && messages.some(m => m.priority === "HIGH" && !known.has(m.message_id))) beep();
-  known = new Set(messages.map(m => m.message_id));
+  if (known && messages.some(m => m.priority === "HIGH" && !known.has(m.key))) beep();
+  known = new Set(messages.map(m => m.key));
   const signature = JSON.stringify(messages);
   if (signature === lastList) return;       // keep focus on buttons between polls
   lastList = signature;
@@ -141,7 +141,7 @@ function renderList(messages) {
     if (next) card.append(el("button", {
       className: m.status === "received" ? "primary" : "",
       textContent: next[1],
-      onclick: () => post("/api/status", {id: m.message_id, status: next[0]})
+      onclick: () => post("/api/status", {key: m.key, status: next[0]})
     }));
     return card;
   }));
@@ -184,13 +184,15 @@ document.querySelectorAll("[data-sos]").forEach(b => b.onclick = () => post("/ap
 
 async function refresh() {
   try {
-    const state = await (await fetch("/api/state")).json();
+    const state = await (await fetch("/api/state?v=" + version)).json();
     $("offline").hidden = true;
     $("mapPanel").hidden = !state.mesh;
     $("main").classList.toggle("mesh", !!state.mesh);
-    renderList(state.messages);
+    if (state.messages) renderList(state.messages);
+    version = state.version;
     if (state.mesh) renderMesh(state.mesh);
   } catch {
+    version = "";                 // a restarted base counts from zero again
     $("offline").hidden = false;
   }
 }

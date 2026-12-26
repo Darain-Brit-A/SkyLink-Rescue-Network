@@ -38,7 +38,9 @@ def main():
     print(f"  Give drone operators this address : {protocol.lan_ip()}:{base.port}")
     print(f"  Dashboard                         : http://127.0.0.1:{board.port}")
     print(f"  Messages saved to                 : {os.path.abspath(args.messages)}")
-    print(f"  Signed frames                     : {'on' if args.key else 'off (use --key)'}")
+    print(f"  Signed frames                     : {'on' if args.key else 'off'}")
+    if not args.key:
+        print(f"  {protocol.UNSIGNED_WARNING}")
     print("\nWaiting for emergency messages. Press Ctrl+C to stop.\n", flush=True)
     try:
         while True:  # an untimed wait ignores Ctrl+C on older Windows

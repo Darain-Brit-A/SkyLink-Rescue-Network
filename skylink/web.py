@@ -2,6 +2,7 @@
 
 import ipaddress
 import json
+import socket
 import threading
 import time
 from collections import defaultdict
@@ -14,10 +15,39 @@ from .protocol import ProtocolError
 
 STATIC = Path(__file__).with_name("static")
 MAX_BODY = 8 * 1024
+DEADLINE = 15         # seconds for a whole request, however slowly it arrives
+RETRY_GAP = 15        # seconds before the same SOS is handed to the drone again
+STATUS_WINDOW = 10    # status lookups per window, per phone and in total
+STATUS_PER_PEER, STATUS_TOTAL = 60, 200
 
 
 class _Handler(BaseHTTPRequestHandler):
     timeout = 10
+
+    def setup(self):
+        super().setup()
+        self.cutoff = threading.Timer(DEADLINE, self._cut)
+        self.cutoff.daemon = True
+        self.cutoff.start()
+
+    def _cut(self):
+        try:
+            self.connection.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    def handle(self):
+        try:
+            super().handle()
+        except OSError:  # cut off, or the phone went away
+            self.close_connection = True
+
+    def finish(self):
+        self.cutoff.cancel()
+        try:
+            super().finish()
+        except OSError:
+            pass
 
     def log_message(self, *args):
         pass
@@ -87,13 +117,15 @@ class _Handler(BaseHTTPRequestHandler):
         self._handle("POST")
 
 
-class WebServer(ThreadingHTTPServer):
+class WebServer(protocol.Bounded, ThreadingHTTPServer):
+    max_total, max_per_peer = 64, 8
     daemon_threads = True
     block_on_close = False
     allow_reuse_address = protocol.Server.allow_reuse_address
 
     def __init__(self, address, page, routes):
         self.page, self.routes = page, routes
+        self._open, self._count_lock = {}, threading.Lock()
         super().__init__(address, _Handler)
         self.port = self.server_address[1]
 
@@ -110,10 +142,14 @@ def dashboard(base, host="127.0.0.1", port=8000, mesh=None):
     """Rescue dashboard. `mesh` (demo only) adds the drone map and controls."""
 
     def state(data, peer):
-        return 200, {"messages": base.inbox(), "mesh": mesh.state() if mesh else None}
+        version = base.version  # read first: a change during inbox() is sent next time
+        reply = {"version": version, "mesh": mesh.state() if mesh else None}
+        if data.get("v") != str(version):
+            reply["messages"] = base.inbox()
+        return 200, reply
 
     def set_status(data, peer):
-        base.set_status(str(data["id"]), str(data["status"]))
+        base.set_status(str(data["key"]), str(data["status"]))
         return 200, {"ok": True}
 
     routes = {("GET", "/api/state"): state, ("POST", "/api/status"): set_status}
@@ -125,7 +161,9 @@ def dashboard(base, host="127.0.0.1", port=8000, mesh=None):
 
 def portal(node, host="0.0.0.0", port=8080, limit=10, window=60):
     """SOS page served by a drone, so a victim only needs a phone browser."""
-    recent = defaultdict(dict)  # device -> {message_id: when it was accepted}
+    recent = defaultdict(dict)  # phone -> {fingerprint: [first accepted, last handed over]}
+    lookups = defaultdict(int)  # phone -> status lookups in the current window
+    window_start = [time.monotonic()]
     lock = threading.Lock()
 
     def submit_limited(peer, message):
@@ -133,13 +171,16 @@ def portal(node, host="0.0.0.0", port=8080, limit=10, window=60):
         now = time.monotonic()
         with lock:  # held across submit so parallel requests cannot slip past
             accepted = recent[peer]
-            for old in [i for i, when in accepted.items() if now - when > window]:
+            key = protocol.fingerprint(message)
+            for old in [k for k, (first, _) in accepted.items() if now - first > window]:
                 del accepted[old]
-            if message["message_id"] not in accepted and len(accepted) >= limit:
+            if key not in accepted and len(accepted) >= limit:
                 return None
-            reply = node.submit(message)
+            if key in accepted and now - accepted[key][1] < RETRY_GAP:
+                return {"ok": True, "status": "queued"}
+            reply = node.submit(message, source=peer)
             if reply["ok"]:
-                accepted.setdefault(message["message_id"], now)
+                accepted[key] = [accepted.get(key, [now])[0], now]
             return reply
 
     def send_sos(data, peer):
@@ -150,10 +191,18 @@ def portal(node, host="0.0.0.0", port=8080, limit=10, window=60):
         reply = submit_limited(peer, message)
         if reply is None:
             return 429, {"error": "too many messages; wait a minute"}
-        return (200 if reply["ok"] else 503), dict(reply, message_id=message["message_id"])
+        return (200 if reply["ok"] else 503), dict(
+            reply, message_id=message["message_id"], key=protocol.fingerprint(message))
 
     def status(data, peer):
-        return 200, node.status(str(data["id"])[:40])
+        with lock:
+            if time.monotonic() - window_start[0] > STATUS_WINDOW:
+                window_start[0] = time.monotonic()
+                lookups.clear()
+            if lookups[peer] >= STATUS_PER_PEER or sum(lookups.values()) >= STATUS_TOTAL:
+                return 429, {"error": "too many lookups; wait a moment"}
+            lookups[peer] += 1
+        return 200, node.status(str(data["key"])[:64])
 
     return WebServer((host, port), "sos.html",
                      {("POST", "/api/sos"): send_sos, ("GET", "/api/status"): status})

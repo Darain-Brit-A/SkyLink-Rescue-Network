@@ -8,6 +8,8 @@ With a shared key, each line is wrapped as {"body": "<json>", "mac": "<hex>"}
 and signed with HMAC-SHA256. This proves who sent a frame and that it was not
 altered. It does not hide the contents. Each signed request also carries a
 random nonce that the reply must repeat, so an old "got it" cannot be replayed.
+It also names the address it was sent to, so it cannot be passed on to another
+machine or bounced back to its sender.
 """
 
 import hashlib
@@ -25,6 +27,9 @@ MAX_FRAME = 32 * 1024
 PRIORITIES = {"HIGH": 1, "MEDIUM": 2, "LOW": 3}
 FIELDS = {"sender_name": 80, "location": 200, "message_text": 1000}
 UNREACHABLE = 16  # route cost meaning "no path to the base station"
+MAX_PATH = 32
+UNSIGNED_WARNING = ("WARNING: no --key set. Anyone on this network can send fake messages "
+                    "and fake confirmations.")
 
 
 class ProtocolError(Exception):
@@ -35,7 +40,7 @@ def clean(value, limit):
     """Strip control characters (stops terminal escape injection) and truncate."""
     # The zero-width joiners are invisible but needed by Indic scripts and emoji.
     text = "".join(c if c.isprintable() or c in "\u200c\u200d" else " " for c in str(value))
-    return " ".join(text.split())[:limit]
+    return " ".join(text.split())[:limit].strip()
 
 
 def make_message(sender_name, location, message_text, priority="MEDIUM", message_id=None):
@@ -66,6 +71,22 @@ def validate(message):
         raise ProtocolError("priority must be HIGH, MEDIUM or LOW")
     out["timestamp"] = clean(message.get("timestamp", ""), 32)
     return out
+
+
+def fingerprint(message):
+    """What makes two messages the same: the ID and everything the victim typed.
+
+    The ID alone is visible on the network, so anyone could reuse it.
+    """
+    parts = [message.get(f) for f in ("message_id", *FIELDS, "priority")]
+    return hashlib.sha256(json.dumps(parts).encode()).hexdigest()
+
+
+def clean_path(value):
+    """The list of drone names a message has passed through, made safe to print."""
+    if not isinstance(value, (list, tuple)):
+        return []
+    return [clean(p, 40) for p in value][-MAX_PATH:]
 
 
 def _sign(body, key):
@@ -120,12 +141,13 @@ def read_line(sock, timeout):
 
 def request(address, obj, key=None, timeout=3.0):
     """Send one request and return the reply. Raises OSError or ProtocolError."""
-    if key:
-        obj = dict(obj, nonce=uuid.uuid4().hex)
     with socket.create_connection(address, timeout=timeout) as sock:
+        if key:
+            obj = dict(obj, nonce=uuid.uuid4().hex, to=list(sock.getpeername()[:2]))
         sock.sendall(encode(obj, key))
         reply = decode(read_line(sock, timeout), key)
-    if key and reply.get("nonce") != obj["nonce"]:
+    # A reply never has a "type", so a request bounced back is not mistaken for one.
+    if "type" in reply or (key and reply.get("nonce") != obj["nonce"]):
         raise ProtocolError("reply does not belong to this request")
     return reply
 
@@ -136,6 +158,8 @@ class _Handler(socketserver.BaseRequestHandler):
         frame = {}
         try:
             frame = decode(read_line(self.request, 5.0), server.key)
+            if server.key and frame.get("to") != list(self.request.getsockname()[:2]):
+                raise ProtocolError("signed for a different address")
             reply = server.dispatch(frame, self.client_address[0])
         except ProtocolError as error:
             server.reject(self.client_address[0], str(error))
@@ -150,7 +174,34 @@ class _Handler(socketserver.BaseRequestHandler):
             pass
 
 
-class Server(socketserver.ThreadingMixIn, socketserver.TCPServer):
+class Bounded:
+    """Mix-in for threaded servers: caps open connections, in total and per peer."""
+
+    max_total, max_per_peer = 128, 32
+
+    def process_request(self, request, client_address):
+        peer = client_address[0]
+        with self._count_lock:
+            full = (sum(self._open.values()) >= self.max_total
+                    or self._open.get(peer, 0) >= self.max_per_peer)
+            if not full:
+                self._open[peer] = self._open.get(peer, 0) + 1
+        if full:
+            self.shutdown_request(request)
+        else:
+            super().process_request(request, client_address)
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            with self._count_lock:
+                self._open[client_address[0]] -= 1
+                if not self._open[client_address[0]]:
+                    del self._open[client_address[0]]
+
+
+class Server(Bounded, socketserver.ThreadingMixIn, socketserver.TCPServer):
     daemon_threads = True
     block_on_close = False
     # On Windows SO_REUSEADDR lets two processes share a port, so leave it off.
@@ -160,6 +211,7 @@ class Server(socketserver.ThreadingMixIn, socketserver.TCPServer):
     def __init__(self, address, dispatch, key=None, log=print):
         self.dispatch, self.key, self.log = dispatch, key, log
         self.rejected = {}  # (peer, reason) -> when it was last logged
+        self._open, self._count_lock = {}, threading.Lock()
         super().__init__(address, _Handler)
 
     def reject(self, peer, reason):
@@ -241,7 +293,8 @@ def parse_address(text, default_port):
 
 
 def log(tag, text):
-    line = f"[{datetime.now():%H:%M:%S}] [{tag}] {text}"
+    # Text from other machines ends up here, so strip terminal escapes and newlines.
+    line = f"[{datetime.now():%H:%M:%S}] [{clean(tag, 40)}] {clean(text, 2000)}"
     try:
         print(line + "\n", end="", flush=True)  # one write, so threads cannot interleave
     except UnicodeEncodeError:  # legacy Windows console code page

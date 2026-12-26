@@ -35,8 +35,8 @@ def send(message, nodes, key=None, attempts=3, pause=1.0):
                 problem = str(error)
                 continue
             if reply.get("ok"):
-                return True, node, reply.get("status")
-            problem = reply.get("error", "refused")
+                return True, node, protocol.clean(reply.get("status"), 40)
+            problem = protocol.clean(reply.get("error", "refused"), 200)
         if attempt < attempts - 1:
             time.sleep(pause)
     return False, None, problem
@@ -49,15 +49,15 @@ def check(message, node, nodes, key=None):
     destroyed. A spare copy is harmless because the base records each ID once.
     """
     try:
-        reply = protocol.request(node, {"type": "status", "id": message["message_id"]}, key)
+        reply = protocol.request(node, {"type": "status", "key": protocol.fingerprint(message)}, key)
     except (OSError, ProtocolError) as error:
         problem = str(error)
     else:
         status = reply.get("status")
         if not reply.get("ok"):
-            return node, reply.get("error", "unknown")
+            return node, protocol.clean(reply.get("error", "unknown"), 200)
         if status != "unknown":
-            return node, DESCRIPTIONS.get(status, status)
+            return node, DESCRIPTIONS.get(status) or protocol.clean(status, 40)
         problem = "no drone on the route has it and the base has not received it"
     ok, used, detail = send(message, nodes, key, attempts=1)
     if not ok:
@@ -89,6 +89,8 @@ def main():
     args = parser.parse_args()
 
     print("EMERGENCY COMMUNICATION SYSTEM - Victim Device")
+    if not args.key:
+        print(protocol.UNSIGNED_WARNING)
     try:
         addresses = args.node or ask("Enter NODE 1 machine's IP address: ").replace(",", " ").split()
         nodes = [protocol.parse_address(a, 5001) for a in addresses]
